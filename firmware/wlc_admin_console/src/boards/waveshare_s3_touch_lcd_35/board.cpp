@@ -83,6 +83,8 @@ class Waveshare35 : public Driver {
     // A restart does not cut the motion sensor's power. Its INT1 shares the BOOT pin, and a pin
     // held low for 10 s wipes the settings, so put the sensor back to "interrupt pins off".
     i2c_write(kMotion, 0x60, 0xB0);
+    delay(20);  // the reset takes up to 15 ms
+    motion_ok_ = begin_motion();
 
     // Expander: amplifier off and both resets high before the pins become outputs.
     expander_out_ = (1 << kExpReset);
@@ -180,6 +182,15 @@ class Waveshare35 : public Driver {
     return false;  // still running: the power chip did not switch off
   }
 
+  bool acceleration(int16_t& x, int16_t& y, int16_t& z) override {
+    uint8_t d[6];
+    if (!motion_ok_ || !i2c_read(kMotion, 0x35, d, sizeof(d))) return false;  // AX_L .. AZ_H
+    x = static_cast<int16_t>(d[0] | (d[1] << 8));
+    y = static_cast<int16_t>(d[2] | (d[3] << 8));
+    z = static_cast<int16_t>(d[4] | (d[5] << 8));
+    return true;
+  }
+
   bool has_sound() const override { return sound_.ready(); }
   void sound_on() override { expander_bit(kExpAmplifier, true); delay(20); }
   void sound_off() override { expander_bit(kExpAmplifier, false); }
@@ -195,6 +206,17 @@ class Waveshare35 : public Driver {
   esp_lcd_panel_io_handle_t panel_io() const { return io_; }
 
  private:
+  // QMI8658: only the accelerometer, in its low-power mode, read over I2C. Both interrupt pins stay
+  // off (high impedance): INT1 is the BOOT pin. If that cannot be read back, the sensor stays off.
+  bool begin_motion() {
+    uint8_t id = 0, ctrl1 = 0xFF;
+    if (!i2c_read(kMotion, 0x00, &id, 1) || id != 0x05) return false;  // WHO_AM_I
+    if (!i2c_write(kMotion, 0x02, 0x40) ||                              // CTRL1: auto-increment, INT1 and INT2 off
+        !i2c_read(kMotion, 0x02, &ctrl1, 1) || (ctrl1 & 0x18)) return false;
+    return i2c_write(kMotion, 0x03, 0x0E) &&  // CTRL2: 2 g, low power 11 Hz
+           i2c_write(kMotion, 0x08, 0x01);    // CTRL7: accelerometer only (low power needs the gyro off)
+  }
+
   bool begin_power() {
     uint8_t id = 0;
     if (!i2c_read(kPower, 0x03, &id, 1) || id != 0x4A) return false;
@@ -258,7 +280,7 @@ class Waveshare35 : public Driver {
   SemaphoreHandle_t drawn_ = nullptr;
   Es8311Sound sound_;
   uint8_t expander_out_ = 0;
-  bool power_ok_ = false, touch_ok_ = false, upside_down_ = false;
+  bool power_ok_ = false, touch_ok_ = false, upside_down_ = false, motion_ok_ = false;
 };
 
 Waveshare35 g_board;

@@ -104,6 +104,8 @@ wlc::ui::Snapshot g_last;
 uint8_t g_bright_level = 2;                // 0 low, 1 medium, 2 high
 uint32_t g_off_after_ms = 120000;          // 0 = never
 uint32_t g_power_off_after_ms = 0;         // the whole board; 0 = never
+bool g_power_motion = true;                // moving the board counts as use
+bool g_motion_ok = false;                  // the board has a motion sensor that answers
 uint8_t g_volume = 2;                      // 0 off, 1 low, 2 medium, 3 high
 volatile int16_t g_tone_amp = 6000;        // read by the tone task
 const uint8_t kBrightValues[3] = {90, 170, 255};
@@ -707,6 +709,7 @@ void prefs_load() {
   g_bright_level = std::min<uint8_t>(2, p.getUChar("bri", 2));
   g_off_after_ms = p.getULong("off", 120000);
   g_power_off_after_ms = p.getULong("poff", 0);
+  g_power_motion = p.getBool("pmot", true);
   g_volume = std::min<uint8_t>(3, p.getUChar("vol", 2));
   g_ports_hint_seen = p.getBool("phint", false);
   g_upside_down = p.getBool("flip", false);
@@ -720,6 +723,7 @@ void prefs_save() {
   p.putUChar("bri", g_bright_level);
   p.putULong("off", g_off_after_ms);
   p.putULong("poff", g_power_off_after_ms);
+  p.putBool("pmot", g_power_motion);
   p.putUChar("vol", g_volume);
   p.putBool("phint", g_ports_hint_seen);
   p.putBool("flip", g_upside_down);
@@ -1918,9 +1922,41 @@ void build_power_overlay() {
   show(g_power_overlay, false);
 }
 
+// Moved: tilted, picked up or carried. The reading must differ from the last resting one by more
+// than kMotionStep in two reads in a row, so a single bump of the desk does not count.
+constexpr int32_t kMotionStep = 2450;  // about 0.15 g, 16384 per g
+constexpr uint32_t kMotionEveryMs = 500;
+bool poll_motion(uint32_t now) {
+  static uint32_t last_ms = 0;
+  static int32_t rx = 0, ry = 0, rz = 0;  // the resting reading
+  static bool have_rest = false;
+  static uint8_t over = 0;
+  if (!g_motion_ok || now - last_ms < kMotionEveryMs) return false;
+  last_ms = now;
+  int16_t x, y, z;
+  if (!g_board->acceleration(x, y, z)) return false;
+  if (!have_rest) {
+    rx = x, ry = y, rz = z;
+    have_rest = true;
+    return false;
+  }
+  const int32_t dx = x - rx, dy = y - ry, dz = z - rz;
+  const int32_t step = (int32_t)std::sqrt((float)dx * dx + (float)dy * dy + (float)dz * dz);
+  if (step <= kMotionStep) {
+    over = 0;
+    return false;
+  }
+  if (++over < 2) return false;
+  over = 0;
+  rx = x, ry = y, rz = z;
+  ui_log(false, "ui: moved (%ld mg)\n", (long)(step * 1000 / 16384));
+  return true;
+}
+
 // Called from poll(). kept_on: something on the screen still needs the user.
 void poll_power(uint32_t now, bool kept_on) {
   if (!g_board->can_power_off()) return;
+  if (poll_motion(now) && g_power_motion) g_power_active_ms = now;
   // On the charger it never switches off by itself.
   if (kept_on || g_bat.external_power || g_bat.charging) g_power_active_ms = now;
   if (g_power_ask == PowerAsk::Warning) {
@@ -1969,6 +2005,12 @@ void on_power_after(lv_event_t* e) {
   toast("Saved", ToastKind::Ok);
 }
 void on_power_now(lv_event_t*) { power_ask_open(PowerAsk::Confirm); }
+void on_power_motion(lv_event_t* e) {
+  g_power_motion = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  g_power_active_ms = millis();
+  prefs_save();
+  toast("Saved", ToastKind::Ok);
+}
 
 void open_power_page(lv_event_t*) {
   lv_obj_t* b = open_sub("Power");
@@ -1981,9 +2023,13 @@ void open_power_page(lv_event_t*) {
   for (uint32_t i = 0; i < 5; i++) if (kPowerOffOpts[i] == g_power_off_after_ms) sel = i;
   lv_obj_t* d = make_dropdown(b, "Never\n10 minutes\n15 minutes\n30 minutes\n1 hour", sel);
   lv_obj_add_event_cb(d, on_power_after, LV_EVENT_VALUE_CHANGED, nullptr);
+  if (g_motion_ok) make_switch_row(b, "Motion keeps it on", g_power_motion, on_power_motion);
   make_label(b, &lv_font_montserrat_16, kMuted,
-             "Only on battery. Touch, PWR, console traffic, SSH sessions, the app over Bluetooth and a "
-             "computer on USB count as use. A 30-second warning comes first.");
+             g_motion_ok && g_power_motion
+                 ? "Only on battery. Moving it, touch, PWR, console traffic, SSH sessions, the app over "
+                   "Bluetooth and a computer on USB count as use. A 30-second warning comes first."
+                 : "Only on battery. Touch, PWR, console traffic, SSH sessions, the app over Bluetooth and a "
+                   "computer on USB count as use. A 30-second warning comes first.");
   make_button_outline(b, LV_SYMBOL_POWER " Power off now", on_power_now);
   make_label(b, &lv_font_montserrat_16, kMuted, "Press PWR to turn it back on.");
 }
@@ -2517,6 +2563,11 @@ void begin(const Actions& actions) {
   g_h = g_board->screen().height;
   ui_log(true, "ui: touch %s, sound %s\n", g_board->touch_present() ? "ready" : "missing",
          g_board->has_sound() ? "ready" : "missing");
+  {
+    int16_t x, y, z;
+    g_motion_ok = g_board->acceleration(x, y, z);
+    if (g_board->can_power_off()) ui_log(true, "ui: motion sensor %s\n", g_motion_ok ? "ready" : "missing");
+  }
   cal_load();
 
   lv_init();

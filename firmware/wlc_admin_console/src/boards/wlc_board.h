@@ -59,6 +59,9 @@ class Driver {
   virtual bool can_power_off() const { return false; }
   virtual bool power_off() { return false; }
 
+  // Acceleration from a motion sensor, 16384 per g. False on boards without one, or when it fails.
+  virtual bool acceleration(int16_t& x, int16_t& y, int16_t& z) { (void)x; (void)y; (void)z; return false; }
+
   // Sound. tone() blocks and is called from a task of its own, between sound_on() and sound_off().
   virtual bool has_sound() const { return false; }
   virtual void sound_on() {}
