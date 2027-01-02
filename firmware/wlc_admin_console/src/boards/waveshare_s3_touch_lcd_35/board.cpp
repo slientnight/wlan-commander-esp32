@@ -170,6 +170,16 @@ class Waveshare35 : public Driver {
     return true;
   }
 
+  // AXP2101 register 0x10 bit 0 switches every output off, as XPowersLib's shutdown() does.
+  bool can_power_off() const override { return power_ok_; }
+  bool power_off() override {
+    if (!power_ok_) return false;
+    ledcWrite(kLcdBacklight, 0);
+    i2c_update(kPower, 0x10, 0x01, 0x01);
+    delay(500);
+    return false;  // still running: the power chip did not switch off
+  }
+
   bool has_sound() const override { return sound_.ready(); }
   void sound_on() override { expander_bit(kExpAmplifier, true); delay(20); }
   void sound_off() override { expander_bit(kExpAmplifier, false); }

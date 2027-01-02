@@ -54,6 +54,11 @@ class Driver {
 
   virtual bool battery(Battery& out) { (void)out; return false; }
 
+  // Switching the whole board off, on boards with a power chip that can. power_off() returns
+  // only if it failed; the board comes back on with its power button.
+  virtual bool can_power_off() const { return false; }
+  virtual bool power_off() { return false; }
+
   // Sound. tone() blocks and is called from a task of its own, between sound_on() and sound_off().
   virtual bool has_sound() const { return false; }
   virtual void sound_on() {}

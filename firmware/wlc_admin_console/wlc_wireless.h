@@ -36,6 +36,7 @@ class WirelessSubsystem {
 
   void trigger_identify(uint32_t duration_ms);
   size_t mesh_peer_count() const;
+  bool ble_connected() const;  // the app is connected over Bluetooth
   std::string network_summary() const;
   bool has_ip_interface() const;
   std::string active_ip() const;

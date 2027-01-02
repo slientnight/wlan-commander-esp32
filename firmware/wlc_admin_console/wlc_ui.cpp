@@ -103,6 +103,7 @@ wlc::ui::Snapshot g_last;
 // User display and sound settings (NVS "wlc_ui")
 uint8_t g_bright_level = 2;                // 0 low, 1 medium, 2 high
 uint32_t g_off_after_ms = 120000;          // 0 = never
+uint32_t g_power_off_after_ms = 0;         // the whole board; 0 = never
 uint8_t g_volume = 2;                      // 0 off, 1 low, 2 medium, 3 high
 volatile int16_t g_tone_amp = 6000;        // read by the tone task
 const uint8_t kBrightValues[3] = {90, 170, 255};
@@ -118,6 +119,7 @@ uint32_t dim_after_ms() {
 enum class ScreenState { On, Dim, Off };
 ScreenState g_screen = ScreenState::On;
 uint32_t g_last_activity_ms = 0;
+uint32_t g_power_active_ms = 0;  // last use that keeps the board on: not only the screen
 bool g_swallow_touch = false;  // first touch on a dim or dark screen only wakes it
 bool g_qr_open = false;
 bool g_side_dark = false;  // switched off with the side button
@@ -451,6 +453,7 @@ void touch_cb(lv_indev_t*, lv_indev_data_t* data) {
   }
   if (pressed) {
     g_last_activity_ms = millis();
+    g_power_active_ms = g_last_activity_ms;
     if (g_screen != ScreenState::On) {
       set_screen(ScreenState::On);
       g_swallow_touch = true;
@@ -703,6 +706,7 @@ void prefs_load() {
   if (!p.begin("wlc_ui", true)) return;
   g_bright_level = std::min<uint8_t>(2, p.getUChar("bri", 2));
   g_off_after_ms = p.getULong("off", 120000);
+  g_power_off_after_ms = p.getULong("poff", 0);
   g_volume = std::min<uint8_t>(3, p.getUChar("vol", 2));
   g_ports_hint_seen = p.getBool("phint", false);
   g_upside_down = p.getBool("flip", false);
@@ -715,6 +719,7 @@ void prefs_save() {
   if (!p.begin("wlc_ui", false)) return;
   p.putUChar("bri", g_bright_level);
   p.putULong("off", g_off_after_ms);
+  p.putULong("poff", g_power_off_after_ms);
   p.putUChar("vol", g_volume);
   p.putBool("phint", g_ports_hint_seen);
   p.putBool("flip", g_upside_down);
@@ -1847,6 +1852,142 @@ void open_display_page(lv_event_t*) {
   make_button_outline(b, "Test beep", on_test_beep);
 }
 
+// ----- More: Power (boards whose power chip can switch them off) -----
+const uint32_t kPowerOffOpts[] = {0, 600000, 900000, 1800000, 3600000};
+constexpr uint32_t kPowerWarnMs = 30000;
+enum class PowerAsk { None, Confirm, Warning };
+PowerAsk g_power_ask = PowerAsk::None;
+uint32_t g_power_warn_until = 0;
+uint32_t g_power_warn_from = 0;  // g_power_active_ms when the warning began: any use since cancels it
+uint64_t g_power_traffic = 0;    // console bytes in and out, all ports
+lv_obj_t* g_power_overlay = nullptr;
+lv_obj_t* g_power_title = nullptr;
+lv_obj_t* g_power_text = nullptr;
+lv_obj_t* g_power_go = nullptr;
+lv_obj_t* g_power_cancel_lbl = nullptr;
+lv_obj_t* g_power_lbl = nullptr;
+
+void power_ask_close(lv_event_t* = nullptr) {
+  g_power_ask = PowerAsk::None;
+  g_power_warn_until = 0;
+  show(g_power_overlay, false);
+}
+
+void power_off_now(lv_event_t* = nullptr) {
+  power_ask_close();
+  ui_log(false, "ui: powering off\n");
+  toast("Powering off...");
+  lv_refr_now(nullptr);
+  delay(300);
+  g_board->power_off();  // returns only if the power chip did not switch off
+  g_screen = ScreenState::Off;  // the driver switched the backlight off: light it again
+  set_screen(ScreenState::On);
+  g_last_activity_ms = g_power_active_ms = millis();
+  toast("The board could not power off.", ToastKind::Fail);
+}
+
+void power_ask_open(PowerAsk kind) {
+  g_power_ask = kind;
+  const bool warn = kind == PowerAsk::Warning;
+  set_text(g_power_title, warn ? LV_SYMBOL_POWER " Powering off" : LV_SYMBOL_POWER " Power off?");
+  set_text(g_power_text, warn ? "" : "Console sessions end.\nPress PWR to turn it back on.");
+  set_text(g_power_cancel_lbl, warn ? "Stay on" : "Cancel");
+  show(g_power_go, !warn);
+  show(g_power_overlay, true);
+  lv_obj_move_foreground(g_power_overlay);
+}
+
+void build_power_overlay() {
+  g_power_overlay = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(g_power_overlay, g_w, g_h);
+  lv_obj_set_pos(g_power_overlay, 0, 0);
+  lv_obj_set_style_radius(g_power_overlay, 0, 0);
+  lv_obj_set_style_border_width(g_power_overlay, 0, 0);
+  lv_obj_set_style_bg_color(g_power_overlay, kBg, 0);
+  lv_obj_set_style_bg_opa(g_power_overlay, LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_all(g_power_overlay, landscape() ? 12 : 16, 0);
+  lv_obj_set_style_pad_row(g_power_overlay, landscape() ? 8 : 14, 0);
+  lv_obj_set_flex_flow(g_power_overlay, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(g_power_overlay, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_remove_flag(g_power_overlay, LV_OBJ_FLAG_SCROLLABLE);
+  g_power_title = make_label(g_power_overlay, landscape() ? &lv_font_montserrat_20 : &lv_font_montserrat_28, kWarn, "");
+  g_power_text = make_label(g_power_overlay, &lv_font_montserrat_20, kText, "");
+  g_power_go = make_button(g_power_overlay, LV_SYMBOL_POWER " Power off", power_off_now);
+  lv_obj_t* cancel = make_button_outline(g_power_overlay, "Cancel", power_ask_close);
+  g_power_cancel_lbl = lv_obj_get_child(cancel, 0);
+  show(g_power_overlay, false);
+}
+
+// Called from poll(). kept_on: something on the screen still needs the user.
+void poll_power(uint32_t now, bool kept_on) {
+  if (!g_board->can_power_off()) return;
+  // On the charger it never switches off by itself.
+  if (kept_on || g_bat.external_power || g_bat.charging) g_power_active_ms = now;
+  if (g_power_ask == PowerAsk::Warning) {
+    if (g_power_active_ms != g_power_warn_from || !g_power_off_after_ms) {
+      power_ask_close();
+      toast("Staying on", ToastKind::Ok);
+    } else if ((int32_t)(now - g_power_warn_until) >= 0) {
+      power_off_now();
+    } else {
+      char buf[64];
+      snprintf(buf, sizeof(buf), "Not in use.\nPowering off in %lu s.",
+               (unsigned long)((g_power_warn_until - now + 999) / 1000));
+      set_text(g_power_text, buf);
+      // The lock page may have come up over it when the screen lit.
+      if (lv_obj_get_index(g_power_overlay) != (int32_t)lv_obj_get_child_count(lv_layer_top()) - 1)
+        lv_obj_move_foreground(g_power_overlay);
+    }
+    return;
+  }
+  if (g_power_ask != PowerAsk::None || !g_power_off_after_ms) return;
+  if (now - g_power_active_ms >= g_power_off_after_ms - kPowerWarnMs) {
+    g_power_warn_from = g_power_active_ms;
+    g_power_warn_until = now + kPowerWarnMs;
+    power_ask_open(PowerAsk::Warning);
+    tone_now();
+  }
+}
+
+void refresh_power() {
+  if (!g_power_lbl) return;
+  char buf[96];
+  if (!g_bat.present) {
+    snprintf(buf, sizeof(buf), "%s", g_bat.external_power ? "No battery. On USB power." : "No battery found.");
+  } else {
+    const char* state = g_bat.full ? ", full" : g_bat.charging ? ", charging" : g_bat.external_power ? ", on USB power" : "";
+    if (g_bat.percent >= 0) snprintf(buf, sizeof(buf), "%d%%, %.2f V%s", g_bat.percent, g_bat.millivolts / 1000.0, state);
+    else snprintf(buf, sizeof(buf), "%.2f V%s", g_bat.millivolts / 1000.0, state);
+  }
+  set_text(g_power_lbl, buf);
+}
+
+void on_power_after(lv_event_t* e) {
+  g_power_off_after_ms = kPowerOffOpts[lv_dropdown_get_selected((lv_obj_t*)lv_event_get_target(e))];
+  g_power_active_ms = millis();
+  prefs_save();
+  toast("Saved", ToastKind::Ok);
+}
+void on_power_now(lv_event_t*) { power_ask_open(PowerAsk::Confirm); }
+
+void open_power_page(lv_event_t*) {
+  lv_obj_t* b = open_sub("Power");
+  make_heading(b, "BATTERY");
+  g_power_lbl = make_label(b, &lv_font_montserrat_20, kText, "");
+  refresh_power();
+  g_sub_refresh = refresh_power;
+  make_heading(b, "POWER OFF AFTER");
+  uint32_t sel = 0;
+  for (uint32_t i = 0; i < 5; i++) if (kPowerOffOpts[i] == g_power_off_after_ms) sel = i;
+  lv_obj_t* d = make_dropdown(b, "Never\n10 minutes\n15 minutes\n30 minutes\n1 hour", sel);
+  lv_obj_add_event_cb(d, on_power_after, LV_EVENT_VALUE_CHANGED, nullptr);
+  make_label(b, &lv_font_montserrat_16, kMuted,
+             "Only on battery. Touch, PWR, console traffic, SSH sessions, the app over Bluetooth and a "
+             "computer on USB count as use. A 30-second warning comes first.");
+  make_button_outline(b, LV_SYMBOL_POWER " Power off now", on_power_now);
+  make_label(b, &lv_font_montserrat_16, kMuted, "Press PWR to turn it back on.");
+}
+
 // ----- More: USB mode (protected, reboots) -----
 void pick_usb(const char* role, const char* label) {
   if (g_last.usb_role == role) {
@@ -2273,6 +2414,7 @@ void build_ui() {
   g_more_lock_row = make_row(more, LV_SYMBOL_EYE_CLOSE "  Lock the screen", lock_now);
   show(g_more_lock_row, false);
   make_row(more, LV_SYMBOL_IMAGE "  Display and sound", open_display_page);
+  if (g_board->can_power_off()) make_row(more, LV_SYMBOL_POWER "  Power", open_power_page);
   make_row(more, LV_SYMBOL_USB "  USB mode", open_usb_page);
   make_row(more, LV_SYMBOL_WIFI "  Connection mode", open_mode_page);
   make_row(more, LV_SYMBOL_BLUETOOTH "  Bluetooth range", open_ble_page);
@@ -2310,6 +2452,7 @@ void build_ui() {
   build_overlays();
   build_hold_ui();
   build_find_me();
+  build_power_overlay();
   build_lock_page();
 }
 
@@ -2477,7 +2620,11 @@ void poll() {
     side_ms = now;
     const bool side = g_board->side_button();
     if (side && !side_was) {
-      if (g_screen == ScreenState::On && g_off_after_ms) {
+      g_power_active_ms = now;
+      if (g_power_ask != PowerAsk::None) {
+        // A press during the power-off question or warning only answers it: stay on.
+        if (g_power_ask == PowerAsk::Confirm) power_ask_close();
+      } else if (g_screen == ScreenState::On && g_off_after_ms) {
         g_last_activity_ms = now - g_off_after_ms;
         g_side_dark = true;
       } else {
@@ -2493,7 +2640,8 @@ void poll() {
   // With a PIN it always goes dark: that is what locks the screen again.
   const bool watching = live_is_open() && !has_pin_lock() && g_bat.external_power && !g_side_dark;
   const bool busy = finding || watching || g_qr_open || g_last.pending_confirm || g_boot_waiting;
-  if (busy) g_last_activity_ms = now;
+  poll_power(now, finding || g_qr_open || g_last.pending_confirm || g_boot_waiting);
+  if (busy || g_power_ask != PowerAsk::None) g_last_activity_ms = now;
   if (g_side_dark && now - g_last_activity_ms < g_off_after_ms) g_side_dark = false;
   const uint32_t idle = now - g_last_activity_ms;
   if (g_off_after_ms && idle >= g_off_after_ms) {
@@ -2625,6 +2773,12 @@ void update(const Snapshot& s) {
   // Status bar
   set_text(g_host_lbl, shown_name(s));
   if (!g_board->battery(g_bat)) g_bat = {};
+  {  // console traffic and open sessions keep the board on, not the screen
+    uint64_t traffic = 0;
+    for (const auto& p : s.ports) traffic += p.rx_bytes + p.tx_bytes;
+    if (traffic != g_power_traffic || s.ssh_sessions > 0 || s.ble_connected || s.usb_connected) g_power_active_ms = millis();
+    g_power_traffic = traffic;
+  }
   set_text(g_batt_lbl, battery_text(!has_pin_lock() || g_w >= 320));  // a narrow screen needs the room for "Lock"
   if (g_bat.percent >= 0 && g_bat.percent < 10 && !g_bat.charging && !g_low_warned) {
     g_low_warned = true;

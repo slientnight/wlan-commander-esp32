@@ -159,6 +159,8 @@ void update_ui(uint64_t now_ms) {
   snap.web_certificate = g_wireless.web_certificate();
   snap.ssh_port = c.ssh_port;
   snap.usb_connected = g_usb_s3.ncm_link_up();
+  snap.ssh_sessions = g_ssh.active_session_count();
+  snap.ble_connected = g_wireless.ble_connected();
   snap.fw_version = WLC_FW_VERSION;
   snap.screen_lock = c.screen_lock;
   snap.screen_lock_stamp = std::hash<std::string>{}(c.screen_lock + c.screen_pin_hash);

@@ -826,6 +826,8 @@ size_t WirelessSubsystem::mesh_peer_count() const {
   return g_wl.mesh_peers.size();
 }
 
+bool WirelessSubsystem::ble_connected() const { return g_wl.ble_connected; }
+
 bool WirelessSubsystem::has_ip_interface() const {
   if (usb_net_up_) return true;
   if (!cfg_) return false;
@@ -980,6 +982,7 @@ void WirelessSubsystem::apply_config(bool, const std::string&) {}
 void WirelessSubsystem::poll(uint64_t) {}
 void WirelessSubsystem::trigger_identify(uint32_t) {}
 size_t WirelessSubsystem::mesh_peer_count() const { return 0; }
+bool WirelessSubsystem::ble_connected() const { return false; }
 std::string WirelessSubsystem::network_summary() const { return "host"; }
 bool WirelessSubsystem::has_ip_interface() const { return false; }
 std::string WirelessSubsystem::active_ip() const { return ""; }

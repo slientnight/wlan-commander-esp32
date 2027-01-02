@@ -78,6 +78,8 @@ struct Snapshot {
   std::string web_certificate;      // SHA-256 as hex, empty while the web page is off
   uint16_t ssh_port = 22;
   bool usb_connected = false;       // a USB host has the device enumerated
+  int ssh_sessions = 0;             // open SSH sessions
+  bool ble_connected = false;       // the app is connected over Bluetooth
   std::string fw_version;
   std::string screen_lock;          // pin | none, empty: never chosen
   size_t screen_lock_stamp = 0;     // another number after every change of the lock or its PIN
