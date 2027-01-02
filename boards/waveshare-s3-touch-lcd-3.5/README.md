@@ -34,7 +34,7 @@ The 2x16 header has 3.3 V levels. For RS-232, put a MAX3232 module between the h
 - **Hardware flow control** is off by default. Switching it on for port 1 switches port 2 off. It uses GPIO40 (RTS, header pin 11) and GPIO41 (CTS, pin 13), which the case below does not reach.
 - **Do not connect anything to GPIO0** (header pin 20). It is the BOOT button, and holding it low for 10 seconds erases all settings.
 - **The USB-C port gives no power.** A USB console cable would need its own 5 V.
-- **Battery:** check the polarity of the plug before you connect it. There is no standard for this connector. **The speaker socket takes the same plug.** In Waveshare's numbered picture the battery socket is 18, the speaker is 7. The firmware charges with 200 mA, up to 4.1 V.
+- **Battery:** check the polarity of the plug before you connect it. There is no standard for this connector. **The speaker socket takes the same plug.** In Waveshare's numbered picture the battery socket is 18, the speaker is 7. The firmware charges with 200 mA, up to 4.1 V. More > Power > Charge speed raises it to 500 mA or 1 A: pick at most half the battery's capacity per hour (1 A for 2000 mAh or more), because the socket has no temperature wire.
 
 ## Build and flash
 

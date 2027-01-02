@@ -182,6 +182,12 @@ class Waveshare35 : public Driver {
     return false;  // still running: the power chip did not switch off
   }
 
+  // AXP2101 register 0x62: 8 is 200 mA, then 100 mA a step up to 16, 1000 mA.
+  bool set_charge_current(uint16_t ma) override {
+    if (!power_ok_ || ma < 200 || ma > 1000) return false;
+    return i2c_update(kPower, 0x62, 0x1F, static_cast<uint8_t>(8 + (ma - 200) / 100));
+  }
+
   bool acceleration(int16_t& x, int16_t& y, int16_t& z) override {
     uint8_t d[6];
     if (!motion_ok_ || !i2c_read(kMotion, 0x35, d, sizeof(d))) return false;  // AX_L .. AZ_H
@@ -222,7 +228,8 @@ class Waveshare35 : public Driver {
     if (!i2c_read(kPower, 0x03, &id, 1) || id != 0x4A) return false;
     bool ok = i2c_write(kPower, 0x92, (3300 - 500) / 100);  // ALDO1, the codec's supply: 3.3 V
     ok &= i2c_update(kPower, 0x90, 0x31, 0x01);             // ALDO1 on; the camera's BLDO1 and 2 off
-    // Charging as in Waveshare's firmware: gentle, for a battery of unknown size.
+    // Charging as in Waveshare's firmware: gentle, for a battery of unknown size. The screen's
+    // Power page may raise it with set_charge_current().
     ok &= i2c_update(kPower, 0x30, 0x03, 0x01);  // measure the battery; its socket has no sensor wire
     ok &= i2c_update(kPower, 0x61, 0x03, 0x02);  // pre-charge 50 mA
     ok &= i2c_update(kPower, 0x62, 0x1F, 0x08);  // charge 200 mA

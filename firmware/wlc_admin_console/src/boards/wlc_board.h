@@ -58,6 +58,8 @@ class Driver {
   // only if it failed; the board comes back on with its power button.
   virtual bool can_power_off() const { return false; }
   virtual bool power_off() { return false; }
+  // Battery charge current in mA, on boards whose power chip sets it. False if it cannot.
+  virtual bool set_charge_current(uint16_t ma) { (void)ma; return false; }
 
   // Acceleration from a motion sensor, 16384 per g. False on boards without one, or when it fails.
   virtual bool acceleration(int16_t& x, int16_t& y, int16_t& z) { (void)x; (void)y; (void)z; return false; }

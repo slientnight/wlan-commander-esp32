@@ -105,6 +105,7 @@ uint8_t g_bright_level = 2;                // 0 low, 1 medium, 2 high
 uint32_t g_off_after_ms = 120000;          // 0 = never
 uint32_t g_power_off_after_ms = 0;         // the whole board; 0 = never
 bool g_power_motion = true;                // moving the board counts as use
+uint16_t g_charge_ma = 200;                // battery charge current
 bool g_motion_ok = false;                  // the board has a motion sensor that answers
 uint8_t g_volume = 2;                      // 0 off, 1 low, 2 medium, 3 high
 volatile int16_t g_tone_amp = 6000;        // read by the tone task
@@ -710,6 +711,7 @@ void prefs_load() {
   g_off_after_ms = p.getULong("off", 120000);
   g_power_off_after_ms = p.getULong("poff", 0);
   g_power_motion = p.getBool("pmot", true);
+  g_charge_ma = p.getUShort("chg", 200);
   g_volume = std::min<uint8_t>(3, p.getUChar("vol", 2));
   g_ports_hint_seen = p.getBool("phint", false);
   g_upside_down = p.getBool("flip", false);
@@ -724,6 +726,7 @@ void prefs_save() {
   p.putULong("off", g_off_after_ms);
   p.putULong("poff", g_power_off_after_ms);
   p.putBool("pmot", g_power_motion);
+  p.putUShort("chg", g_charge_ma);
   p.putUChar("vol", g_volume);
   p.putBool("phint", g_ports_hint_seen);
   p.putBool("flip", g_upside_down);
@@ -1859,11 +1862,16 @@ void open_display_page(lv_event_t*) {
 // ----- More: Power (boards whose power chip can switch them off) -----
 const uint32_t kPowerOffOpts[] = {0, 600000, 900000, 1800000, 3600000};
 constexpr uint32_t kPowerWarnMs = 30000;
-enum class PowerAsk { None, Confirm, Warning };
+enum class PowerAsk { None, Confirm, Warning, Empty };  // Empty: the battery is nearly flat
 PowerAsk g_power_ask = PowerAsk::None;
 uint32_t g_power_warn_until = 0;
 uint32_t g_power_warn_from = 0;  // g_power_active_ms when the warning began: any use since cancels it
 uint64_t g_power_traffic = 0;    // console bytes in and out, all ports
+constexpr int kEmptyPercent = 3;
+constexpr uint16_t kEmptyMillivolts = 3300;
+constexpr uint32_t kEmptySnoozeMs = 120000;
+uint8_t g_empty_reads = 0;
+uint32_t g_empty_snooze_until = 0;
 lv_obj_t* g_power_overlay = nullptr;
 lv_obj_t* g_power_title = nullptr;
 lv_obj_t* g_power_text = nullptr;
@@ -1872,6 +1880,7 @@ lv_obj_t* g_power_cancel_lbl = nullptr;
 lv_obj_t* g_power_lbl = nullptr;
 
 void power_ask_close(lv_event_t* = nullptr) {
+  if (g_power_ask == PowerAsk::Empty) g_empty_snooze_until = millis() + kEmptySnoozeMs;
   g_power_ask = PowerAsk::None;
   g_power_warn_until = 0;
   show(g_power_overlay, false);
@@ -1892,8 +1901,9 @@ void power_off_now(lv_event_t* = nullptr) {
 
 void power_ask_open(PowerAsk kind) {
   g_power_ask = kind;
-  const bool warn = kind == PowerAsk::Warning;
-  set_text(g_power_title, warn ? LV_SYMBOL_POWER " Powering off" : LV_SYMBOL_POWER " Power off?");
+  const bool warn = kind != PowerAsk::Confirm;
+  set_text(g_power_title, kind == PowerAsk::Empty ? LV_SYMBOL_BATTERY_EMPTY " Battery empty"
+                          : warn ? LV_SYMBOL_POWER " Powering off" : LV_SYMBOL_POWER " Power off?");
   set_text(g_power_text, warn ? "" : "Console sessions end.\nPress PWR to turn it back on.");
   set_text(g_power_cancel_lbl, warn ? "Stay on" : "Cancel");
   show(g_power_go, !warn);
@@ -1953,10 +1963,43 @@ bool poll_motion(uint32_t now) {
   return true;
 }
 
+// Low battery: at 3 % or less (3.3 V if the chip gives no percent), on battery, for 10 readings in a
+// row, the board switches itself off after a 30 s warning, whatever Power off after says. Stay on
+// puts it off for 2 minutes; USB power ends it.
+void check_empty_battery() {  // from update(), once a second
+  const bool empty = g_bat.present && !g_bat.external_power && !g_bat.charging &&
+                     (g_bat.percent >= 0 ? g_bat.percent <= kEmptyPercent
+                                         : g_bat.millivolts > 0 && g_bat.millivolts <= kEmptyMillivolts);
+  g_empty_reads = empty ? (uint8_t)std::min<int>(g_empty_reads + 1, 10) : 0;
+}
+
 // Called from poll(). kept_on: something on the screen still needs the user.
 void poll_power(uint32_t now, bool kept_on) {
   if (!g_board->can_power_off()) return;
   if (poll_motion(now) && g_power_motion) g_power_active_ms = now;
+  if (g_power_ask == PowerAsk::Empty) {
+    if (g_bat.external_power || g_bat.charging) {
+      power_ask_close();
+      toast("Charging. Staying on.", ToastKind::Ok);
+    } else if ((int32_t)(now - g_power_warn_until) >= 0) {
+      power_off_now();
+    } else {
+      char buf[96];
+      snprintf(buf, sizeof(buf), "Powering off in %lu s to protect the battery.\nPlug in USB to stay on.",
+               (unsigned long)((g_power_warn_until - now + 999) / 1000));
+      set_text(g_power_text, buf);
+      if (lv_obj_get_index(g_power_overlay) != (int32_t)lv_obj_get_child_count(lv_layer_top()) - 1)
+        lv_obj_move_foreground(g_power_overlay);
+    }
+    return;
+  }
+  if (g_empty_reads >= 10 && (int32_t)(now - g_empty_snooze_until) >= 0 &&
+      (g_power_ask == PowerAsk::None || g_power_ask == PowerAsk::Warning)) {
+    g_power_warn_until = now + kPowerWarnMs;
+    power_ask_open(PowerAsk::Empty);
+    tone_now();
+    return;
+  }
   // On the charger it never switches off by itself.
   if (kept_on || g_bat.external_power || g_bat.charging) g_power_active_ms = now;
   if (g_power_ask == PowerAsk::Warning) {
@@ -2005,6 +2048,18 @@ void on_power_after(lv_event_t* e) {
   toast("Saved", ToastKind::Ok);
 }
 void on_power_now(lv_event_t*) { power_ask_open(PowerAsk::Confirm); }
+const char* const kChargeMap[] = {"200 mA", "500 mA", "1 A", ""};
+const uint16_t kChargeOpts[] = {200, 500, 1000};
+void on_charge(lv_event_t* e) {
+  const uint16_t ma = kChargeOpts[segment_selected((lv_obj_t*)lv_event_get_target(e)) % 3];
+  if (!g_board->set_charge_current(ma)) {
+    toast("The power chip did not take it.", ToastKind::Fail);
+    return;
+  }
+  g_charge_ma = ma;
+  prefs_save();
+  toast("Saved", ToastKind::Ok);
+}
 void on_power_motion(lv_event_t* e) {
   g_power_motion = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
   g_power_active_ms = millis();
@@ -2030,6 +2085,12 @@ void open_power_page(lv_event_t*) {
                    "Bluetooth and a computer on USB count as use. A 30-second warning comes first."
                  : "Only on battery. Touch, PWR, console traffic, SSH sessions, the app over Bluetooth and a "
                    "computer on USB count as use. A 30-second warning comes first.");
+  make_label(b, &lv_font_montserrat_16, kMuted, "Below 3 % it switches itself off, with a warning.");
+  make_heading(b, "CHARGE SPEED");
+  make_segment(b, kChargeMap, g_charge_ma >= 1000 ? 2 : g_charge_ma >= 500 ? 1 : 0, on_charge);
+  make_label(b, &lv_font_montserrat_16, kMuted,
+             "Pick at most half the battery's size: 500 mA needs 1000 mAh or more, 1 A needs 2000 mAh. "
+             "The battery has no temperature sensor.");
   make_button_outline(b, LV_SYMBOL_POWER " Power off now", on_power_now);
   make_label(b, &lv_font_montserrat_16, kMuted, "Press PWR to turn it back on.");
 }
@@ -2568,6 +2629,7 @@ void begin(const Actions& actions) {
     g_motion_ok = g_board->acceleration(x, y, z);
     if (g_board->can_power_off()) ui_log(true, "ui: motion sensor %s\n", g_motion_ok ? "ready" : "missing");
   }
+  if (g_charge_ma != 200 && !g_board->set_charge_current(g_charge_ma)) g_charge_ma = 200;
   cal_load();
 
   lv_init();
@@ -2824,6 +2886,7 @@ void update(const Snapshot& s) {
   // Status bar
   set_text(g_host_lbl, shown_name(s));
   if (!g_board->battery(g_bat)) g_bat = {};
+  check_empty_battery();
   {  // console traffic and open sessions keep the board on, not the screen
     uint64_t traffic = 0;
     for (const auto& p : s.ports) traffic += p.rx_bytes + p.tx_bytes;
